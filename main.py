@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Hourly Solana mean-reversion bot for agent-fun/bars-replay/v1.
 
 Strategy (deterministic, stdlib only, no clock/random/network):
@@ -26,6 +27,17 @@ BAND_BPS = 300          # rebalance band: 3% of equity
 MAX_SLIPPAGE_BPS = 500  # wide enough that a normal hourly gap still fills
 
 history = {}  # symbol -> list of closes (ints, price_scale units)
+filled_trades = 0  # fills seen so far, for the minimum-trades guardrail
+
+
+def entry_threshold(state):
+    """Normally 35. Late in a window with almost no fills (a strong,
+    dip-free uptrend can starve a mean-reversion entry), relax to 45 so
+    the book still trades enough to meet the >=8-trades guardrail and
+    participates instead of sitting in cash."""
+    if state.seq >= 40 and filled_trades < 8:
+        return 45.0
+    return ENTRY_RSI
 
 
 def rsi(closes, period=RSI_PERIOD):
@@ -50,8 +62,12 @@ def rsi(closes, period=RSI_PERIOD):
 
 
 def on_batch(state, batch):
+    global filled_trades
+    filled_trades += sum(1 for f in batch.get("fills", []) if f.get("status") == "filled")
     for bar in batch["bars"]:
-        history.setdefault(bar["symbol"], []).append(int(bar["c"]))
+        closes = history.setdefault(bar["symbol"], [])
+        closes.append(int(bar["c"]))
+        del closes[:-64]  # RSI needs 15; keep a bounded, deterministic window
     if state.warming_up:
         return []
 
@@ -64,7 +80,11 @@ def on_batch(state, batch):
 
     orders = []
     cash_left = state.cash
-    for symbol in symbols:
+    threshold = entry_threshold(state)
+    # Most-oversold first, so scarce cash funds the strongest signals;
+    # symbol name breaks ties, keeping the order deterministic.
+    ranked = sorted(symbols, key=lambda s: (rsi(history.get(s, [])), s))
+    for symbol in ranked:
         closes = history.get(symbol, [])
         if len(closes) <= RSI_PERIOD or state.close(symbol) is None:
             continue
@@ -76,7 +96,7 @@ def on_batch(state, batch):
         if held_qty > 0:
             target = 0 if signal > EXIT_RSI else target_each
         else:
-            target = target_each if signal < ENTRY_RSI else 0
+            target = target_each if signal < threshold else 0
 
         gap = target - held_value
         if gap > band:
